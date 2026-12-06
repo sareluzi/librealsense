@@ -362,6 +362,7 @@ function render() {
 }
 
 async function start(known?: Camera) {
+  await stopping
   showError(null)
   setState('starting', 'Starting')
   $('device-detail').textContent = 'Looking for a camera with person detection…'
@@ -427,7 +428,7 @@ async function start(known?: Camera) {
   }
 }
 
-async function stop() {
+async function stopNow() {
   if (!session) return
   const { deviceId, cam, depthMode: mode, align, close } = session
   session = null
@@ -448,6 +449,11 @@ async function stop() {
   // Leave the camera as we found it: other apps expect unaligned depth
   if (mode === 'aligned' && align === 'camera') await setAlignedDepth(deviceId, cam.alignSensorId!, false).catch(() => {})
 }
+
+// A stop finishes its server calls after the page already shows Idle; a start waits for them, or its camera
+// settings would race the stop's
+let stopping: Promise<void> = Promise.resolve()
+const stop = () => (stopping = stopping.then(stopNow))
 
 startBtn.onclick = () => (session ? stop() : start())
 
