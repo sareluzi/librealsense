@@ -16,6 +16,9 @@ from app.core.errors import RealSenseError
 from app.core.config import get_settings
 from app.models.webrtc import WebRTCSession, WebRTCStatus
 
+PC_CLOSE_TIMEOUT_S = 5.0
+
+
 class RealSenseVideoTrack(VideoStreamTrack):
     """Video track that captures frames from RealSense camera."""
 
@@ -299,33 +302,29 @@ class WebRTCManager:
     async def close_session(self, session_id: str) -> bool:
         """Close a WebRTC session."""
         async with self.lock:
-            if session_id not in self.sessions:
-                return False
-
-            # Close peer connection
-            try:
-                await self.sessions[session_id]["pc"].close()
-            except Exception:
-                pass
-
-            # Remove session
-            del self.sessions[session_id]
-            return True
+            session = self.sessions.pop(session_id, None)
+        if session is None:
+            return False
+        await _close_peer_connection(session["pc"])
+        return True
 
     async def _cleanup_sessions(self):
         """Clean up old or disconnected sessions."""
         async with self.lock:
+            # Remove sessions older than 1 hour
             now = time.time()
-            session_ids = list(self.sessions.keys())
+            old = [sid for sid, session in self.sessions.items() if now - session["created_at"] > 3600]
+            pcs = [self.sessions.pop(sid)["pc"] for sid in old]
+        for pc in pcs:
+            await _close_peer_connection(pc)
 
-            for session_id in session_ids:
-                session = self.sessions[session_id]
 
-                # Remove sessions older than 1 hour
-                if now - session["created_at"] > 3600:
-                    try:
-                        await session["pc"].close()
-                    except Exception:
-                        pass
-
-                    del self.sessions[session_id]
+async def _close_peer_connection(pc: RTCPeerConnection) -> None:
+    """Close outside the sessions lock and bounded: a close that never finishes (e.g. its page went away
+    mid-teardown) would otherwise block every other session's offer, answer and close."""
+    try:
+        await asyncio.wait_for(pc.close(), PC_CLOSE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logging.warning("WebRTC peer connection did not close within %.0f s", PC_CLOSE_TIMEOUT_S)
+    except Exception:
+        pass
