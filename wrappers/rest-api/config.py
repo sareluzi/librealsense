@@ -27,5 +27,9 @@ class Settings():
     # The camera's person detection model, for detecting on the host instead (optional)
     PERSON_DETECTOR_MODEL: Path = (Path.home() / ".realsense" / "models"
                                    / "damo-epoch233-mean_ap0.668_inp_416_batch_1_bench.onnx")
+    # RTMPose, for persons' skeletons (optional)
+    PERSON_POSE_MODEL: Path = Path.home() / ".realsense" / "models" / "rtmpose-s_body7_256x192.onnx"
+    # Google's MediaPipe gesture recognizer, for hands and their gestures (optional)
+    HAND_GESTURE_MODEL: Path = Path.home() / ".realsense" / "models" / "gesture_recognizer.task"
 
 settings = Settings()

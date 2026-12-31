@@ -27,7 +27,7 @@
             </button>
             <div class="camera-info">
               <div id="device-name">No camera</div>
-              <div id="device-detail" class="muted">Press play to find a camera with person detection</div>
+              <div id="device-detail" class="muted">Press play to find a camera</div>
             </div>
           </div>
           <div class="slider select">
@@ -53,6 +53,14 @@
             <span><i data-icon="cpu"></i>Host device</span>
             <select id="host-device" aria-label="Host device for person detection"></select>
           </div>
+          <div id="skeleton-device-row" class="where" hidden>
+            <span><i data-icon="skeleton"></i>Skeleton device</span>
+            <select id="skeleton-device" aria-label="Host device for skeletons"></select>
+          </div>
+          <div id="hands-device-row" class="where" hidden>
+            <span><i data-icon="hand"></i>Hands device</span>
+            <select id="hands-device" aria-label="Host device for hand gestures"></select>
+          </div>
           <p id="compute-note" class="muted compute-note"></p>
         </section>
 
@@ -62,6 +70,8 @@
           <button class="toggle" data-toggle="stats"><i data-icon="stats"></i><span>Distance stats</span><span class="switch"></span></button>
           <button class="toggle" data-toggle="tracking"><i data-icon="tracking"></i><span>Tracking &amp; names</span><span class="switch"></span></button>
           <button class="toggle" data-toggle="com"><i data-icon="com"></i><span>Center of mass</span><span class="switch"></span></button>
+          <button class="toggle" data-toggle="skeleton"><i data-icon="skeleton"></i><span>Skeleton</span><span class="switch"></span></button>
+          <button class="toggle" data-toggle="hands"><i data-icon="hand"></i><span>Hand gestures</span><span class="switch"></span></button>
           <button class="toggle" data-toggle="velocity"><i data-icon="velocity"></i><span>Speed &amp; direction</span><span class="switch"></span></button>
           <button class="toggle" data-toggle="smoothing" title="Steady boxes and distances, and keep a person through a frame or two the camera misses"><i data-icon="smooth"></i><span>Stable boxes</span><span class="switch"></span></button>
           <button class="toggle" data-toggle="map"><i data-icon="map"></i><span>Top-down map</span><span class="switch"></span></button>

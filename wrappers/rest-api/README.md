@@ -142,7 +142,8 @@ For more details about the React viewer features and development, see `tools/rea
 ### Person Tracker sample
 
 `examples/person-tracker` is a small web app built on this API for cameras with on-camera person
-detection (e.g. D585). It shows the persons in color over the camera's aligned depth (D585),
+detection (e.g. D585). Other cameras (e.g. D455) work too, with the detection running on this host; that
+needs a model file, see [below](#on-the-camera-or-on-the-host). It shows the persons in color over the camera's aligned depth (D585),
 colors each box by distance and shows count / min / max / average distance. The server also tracks
 each person, so clicking a box names that person and the name follows them, even after they leave
 and come back. Moving persons get a speed and direction arrow, the camera's center-of-mass point of
@@ -212,7 +213,8 @@ vectors on the image.
 #### On the camera or on the host
 
 The page's Compute switches run depth alignment and person detection either on the camera (the
-default) or on this host, to show what the camera saves it. Switching restarts the stream.
+default) or on this host, to show what the camera saves it. Switching restarts the stream. What a camera
+cannot do itself (both, on a D455) always runs on the host.
 
 * **Depth alignment on the host**: the camera's `enable_aligned_depth` is turned off and the stream is
   started with `"align_to": "color"`, so the server aligns depth with the SDK.
@@ -241,9 +243,59 @@ whole machine:
 Host detection runs ONNX Runtime on one thread (about 35 ms per frame here): its default thread pool
 was only 1.5x faster for 4x the CPU.
 
+#### Skeletons
+
+The page's Skeleton switch (off by default) draws each person's 17 COCO joints, found on this host by
+RTMPose-s in the boxes the camera (or host) detected. `PUT .../person-analytics/config` with
+`"skeleton": true` and `"skeleton_device"` (`npu`, `gpu` or `cpu`) does the same for any client; it can
+change while streaming. Each `person_detections` event is then followed by a `person_skeletons` event with
+the same `od_frame_number`:
+
+```json
+{ "device_id": "...", "od_frame_number": 165, "image": {"width": 1280, "height": 720},
+  "skeleton_device": "npu", "skeleton_ms": 3.4,
+  "skeletons": [{"track_id": 4, "joints": [[842.0, 201.3, 0.71], "... 17 of [x, y, score]"]}] }
+```
+
+Skeletons run on a thread of their own: detections never wait for them, and frames that arrive while it is
+busy are skipped. With `smoothing` on, joints are steadied like the boxes. `GET .../person-analytics/skeleton`
+says on which devices they can run, or why not. They need:
+
+* the model, [RTMPose-s body7 256x192](https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip)
+  (MMPose, Apache-2.0): put its `end2end.onnx` at `~/.realsense/models/rtmpose-s_body7_256x192.onnx`
+  (`PERSON_POSE_MODEL` in `config.py`);
+* for the NPU, `pip install openvino`. That also installs `openvino-telemetry`, which reports each import of
+  OpenVINO to Google Analytics; `pip uninstall openvino-telemetry` stops that and nothing here needs it;
+* for the GPU or CPU, ONNX Runtime (`onnxruntime-directml` or `onnxruntime`).
+
+One person took 1.1 ms of inference on an Intel AI Boost NPU, 5.6 ms on the Arc 140V GPU and 18.6 ms on one
+CPU core of the same laptop.
+
+#### Hand gestures
+
+The page's Hand gestures switch (off by default) draws the hands within 1.5 m of the camera, with their
+gesture: fist, open palm, pointing up, thumbs up or down, victory, or I love you. No detected person is
+needed. In the config: `"hands": true`, `"hands_device"` (`npu`, `gpu` or `cpu`) and `"hands_max_distance_m"`.
+Each color frame it has time for gives a `hands` event:
+
+```json
+{ "device_id": "...", "color_frame_number": 230, "image": {"width": 1280, "height": 720},
+  "hands_device": "npu", "hands_ms": 15.2,
+  "hands": [{"gesture": "Thumb_Up", "score": 0.69, "distance_m": 0.62, "joints": [[612.0, 344.5], "... 21 of [x, y]"]}] }
+```
+
+`gesture` is `null` for any other hand pose, and with `smoothing` on it changes only once the new gesture lasts
+3 frames. A hand's distance is read from the aligned depth. Where that has no reading of the hand (nearer than
+the camera can measure), `distance_m` is `null` and the hand's size in the image tells whether it is close enough.
+
+It needs `pip install openvino` (see the note on its telemetry above) and Google's
+[gesture_recognizer.task](https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task)
+(MediaPipe, Apache-2.0) at `~/.realsense/models/` (`HAND_GESTURE_MODEL` in `config.py`); the `mediapipe` package is
+not used. `GET .../person-analytics/hands` says on which devices it can run, or why not.
+
 `GET /system/usage` reports this server process's share of the host, sampled once a second while
-asked: CPU (% of the whole machine, and the parts spent on host person processing, detection and
-alignment), memory, and on
+asked: CPU (% of the whole machine, and the parts spent on host person processing, detection,
+alignment, skeletons and hands), memory, and on
 Windows its GPU and NPU use from the per-process "GPU Engine" counters. Anything the machine cannot
 measure (no `psutil`, no GPU or NPU, another OS) is `null`. The Person Tracker shows it under the
 video: detection, center of mass and distance run on the camera, so the host GPU and NPU stay idle and

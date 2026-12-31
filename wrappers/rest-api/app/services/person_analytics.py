@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from app.models.person_analytics import PersonAnalyticsConfig
-from app.services import person_detector
+from app.services import hand_gestures, person_detector, person_pose
 from app.services.person_com import Intrinsics, person_com
 from app.services.person_detector import LatestFrameWorker
 from app.services.person_motion import CameraMotion
@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 PERSON_CLASS_ID = 0
 EVENT_NAME = "person_detections"
+SKELETONS_EVENT = "person_skeletons"
+HANDS_EVENT = "hands"
 
 
 def read_persons(od_frame: Any) -> List[Dict[str, Any]]:
@@ -87,7 +89,8 @@ class PersonAnalytics:
     """Per-device person results, emitted through ``emit(event, payload)``."""
 
     def __init__(self, emit: Callable[[str, Dict[str, Any]], None], identities_file: Optional[Path] = None,
-                 detector_model: Optional[Path] = None):
+                 detector_model: Optional[Path] = None, pose_model: Optional[Path] = None,
+                 hand_model: Optional[Path] = None):
         self._emit = emit
         self._lock = threading.Lock()
         self._configs: Dict[str, PersonAnalyticsConfig] = {}
@@ -98,7 +101,12 @@ class PersonAnalytics:
         self._last_od_numbers: Dict[str, int] = {}
         self.busy_s = 0.0  # host CPU time spent turning detections into results, for the usage report
         self.detection_busy_s = 0.0  # ... and detecting persons on the host
+        self.skeleton_busy_s = 0.0  # ... and finding their skeletons
+        self.hands_busy_s = 0.0  # ... and hands
         self._detector_model = detector_model or Path()
+        self._pose_model = pose_model or Path()
+        self._hand_model = hand_model or Path()
+        self._models: Dict[Tuple[str, str], Tuple[str, LatestFrameWorker]] = {}  # device, kind -> (host device, worker)
         self._host: Dict[str, Tuple[str, Any, LatestFrameWorker]] = {}  # device -> (host device, detector, worker)
 
     def get_config(self, device_id: str) -> PersonAnalyticsConfig:
@@ -158,6 +166,86 @@ class PersonAnalytics:
             entry = self._host.pop(device_id, None)
         if entry:
             entry[2].stop()
+
+    # ---- Skeletons (person_pose) and hand gestures (hand_gestures): each on a thread of its own, so
+    # detections never wait for them ----
+
+    def model_status(self, kind: str) -> Dict[str, Any]:
+        """For "skeleton" or "hands"."""
+        module, path = {"skeleton": (person_pose, self._pose_model), "hands": (hand_gestures, self._hand_model)}[kind]
+        return module.status(path)
+
+    def stop_models(self, device_id: str, kinds: Tuple[str, ...] = ("skeleton", "hands")) -> None:
+        for kind in kinds:
+            with self._lock:
+                entry = self._models.pop((device_id, kind), None)
+            if entry:
+                entry[1].stop()
+
+    def _submit(self, device_id: str, kind: str, *item: Any) -> None:
+        """Give `item` to the model of `kind`, if the config has it on; starts, moves or stops its worker."""
+        cfg = self.get_config(device_id)
+        on, device = getattr(cfg, kind), getattr(cfg, f"{kind}_device")
+        entry = self._models.get((device_id, kind))
+        if entry and (not on or entry[0] != device):
+            self.stop_models(device_id, (kind,))
+            entry = None
+        if not on:
+            return
+        if not entry:
+            loaded: List[Any] = []
+            entry = (device, LatestFrameWorker(lambda i: self._run_model(device_id, kind, device, loaded, i),
+                                               f"{kind}-{device_id}"))
+            with self._lock:
+                self._models[(device_id, kind)] = entry
+        entry[1].submit(item)
+
+    def _run_model(self, device_id: str, kind: str, device: str, loaded: List[Any], item: Tuple[Any, ...]) -> None:
+        if not loaded:  # loading takes seconds: here it holds up no stream, and this frame is then too old
+            try:
+                loaded.append(person_pose.PoseEstimator(self._pose_model, device) if kind == "skeleton"
+                              else hand_gestures.HandGestures(self._hand_model, device))
+            except Exception as e:
+                logger.error("%s unavailable: %s", kind, e)
+                self.set_config(device_id, self.get_config(device_id).model_copy(update={kind: False}))
+            return
+        (self._find_skeletons if kind == "skeleton" else self._find_hands)(device_id, device, loaded[0], *item)
+
+    def on_frame(self, device_id: str, color_frame: Any, depth_frame: Optional[Any]) -> None:
+        """Every color frame (and depth aligned to it), for what needs no detected person: hands."""
+        self._submit(device_id, "hands", color_frame, depth_frame)
+
+    def _find_hands(self, device_id: str, device: str, model: Any, color_frame: Any, depth_frame: Optional[Any]) -> None:
+        start, wall = time.thread_time(), time.perf_counter()
+        cfg = self.get_config(device_id)
+        vf = color_frame.as_video_frame()
+        i = vf.get_profile().as_video_stream_profile().get_intrinsics()
+        hands = model.find(np.asanyarray(vf.get_data()), _aligned_depth_mm(depth_frame, vf) if depth_frame else None,
+                           i.fx, cfg.hands_max_distance_m)
+        if cfg.smoothing:
+            model.steady(hands, color_frame.get_timestamp() / 1000)
+        self.hands_busy_s += time.thread_time() - start
+        self._emit(HANDS_EVENT, {
+            "device_id": device_id, "color_frame_number": color_frame.get_frame_number(),
+            "image": {"width": vf.get_width(), "height": vf.get_height()},
+            "hands_device": device, "hands_ms": round((time.perf_counter() - wall) * 1000, 1),
+            "hands": [{**h, "joints": h["joints"].round(1).tolist()} for h in hands],
+        })
+
+    def _find_skeletons(self, device_id: str, device: str, pose: Any, color_frame: Any, payload: Dict[str, Any]) -> None:
+        start, wall = time.thread_time(), time.perf_counter()
+        persons = payload["persons"]
+        rgb = np.asanyarray(color_frame.as_video_frame().get_data())
+        joints = [pose.estimate(rgb, p["bbox"]) for p in persons]
+        if self.get_config(device_id).smoothing:
+            pose.smooth({p["track_id"]: j for p, j in zip(persons, joints) if p["track_id"] is not None},
+                        payload["od_timestamp_ms"] / 1000)
+        self.skeleton_busy_s += time.thread_time() - start
+        self._emit(SKELETONS_EVENT, {
+            "device_id": device_id, "od_frame_number": payload["od_frame_number"], "image": payload["image"],
+            "skeleton_device": device, "skeleton_ms": round((time.perf_counter() - wall) * 1000, 1),
+            "skeletons": [{"track_id": p["track_id"], "joints": j.round(2).tolist()} for p, j in zip(persons, joints)],
+        })
 
     def _host_worker(self, device_id: str) -> Optional[LatestFrameWorker]:
         want = self.get_config(device_id).host_device
@@ -245,6 +333,8 @@ class PersonAnalytics:
         payload["persons"], payload["stats"] = persons, distance_stats(persons)
         self.busy_s += time.thread_time() - start
         self._emit(EVENT_NAME, payload)
+        if color_frame:
+            self._submit(device_id, "skeleton", color_frame, payload)
         return payload
 
 

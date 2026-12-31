@@ -144,9 +144,12 @@ def test_config_endpoint_round_trip(monkeypatch):
     client = TestClient(app)
     url = "/api/v1/devices/dev/person-analytics/config"
     assert client.get(url).json() == {"nms_score": 45, "nms_iou": 0.55, "tracking": True, "velocity": True,
-                                     "smoothing": True, "detection": "camera", "host_device": "cpu"}
+                                     "smoothing": True, "detection": "camera", "host_device": "cpu", "skeleton": False,
+                                     "skeleton_device": "npu", "hands": False, "hands_device": "npu",
+                                     "hands_max_distance_m": 1.5}
     new = {"nms_score": 60, "nms_iou": 0.4, "tracking": False, "velocity": False, "smoothing": False,
-           "detection": "camera", "host_device": "cpu"}
+           "detection": "camera", "host_device": "cpu", "skeleton": False, "skeleton_device": "gpu", "hands": False,
+           "hands_device": "gpu", "hands_max_distance_m": 1.0}
     assert client.put(url, json=new).json() == new
     assert client.get(url).json() == new
     assert client.put(url, json={"nms_score": 101, "nms_iou": 0.4}).status_code == 422

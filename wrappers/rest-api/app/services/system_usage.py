@@ -25,7 +25,7 @@ except ImportError:  # optional: CPU and memory are then unknown
 
 INTERVAL_S = 1.0
 IDLE_STOP_S = 10.0  # the sampler stops this long after the last request
-PARTS = ("perception", "detection", "alignment")  # host work reported separately
+PARTS = ("perception", "detection", "alignment", "skeleton", "hands")  # host work reported separately
 
 
 class _GpuEngines:
@@ -85,7 +85,7 @@ class SystemUsage:
     """Latest usage of this process.
 
     `busy_s` returns the CPU seconds spent so far per part of the work ("perception", "detection",
-    "alignment"); each is reported as `<part>_cpu_percent`.
+    "alignment", "skeleton", "hands"); each is reported as `<part>_cpu_percent`.
     """
 
     def __init__(self, busy_s: Optional[Callable[[], Dict[str, float]]] = None):

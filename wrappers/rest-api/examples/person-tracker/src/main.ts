@@ -6,6 +6,8 @@ import {
   findCamera,
   getConfig,
   getHostDetection,
+  getHandsModel,
+  getSkeletonModel,
   onDetections,
   openVideo,
   setAlignedDepth,
@@ -14,14 +16,16 @@ import {
   stopStream,
   type Camera,
   type Detections,
-  type HostDetection,
+  type Hands,
+  type HostModel,
   type Resolution,
+  type Skeletons,
 } from './api'
 import { icon, renderIcons } from './icons'
 import { People } from './people'
 import { Pipeline } from './pipeline'
 import { UsageCard } from './usage'
-import { DISTANCE_BANDS, UNKNOWN_COLOR, drawFrame, drawMap, personAt } from './render'
+import { DISTANCE_BANDS, UNKNOWN_COLOR, drawFrame, drawHands, drawMap, drawSkeletons, personAt } from './render'
 
 // Same expiry as realsense-viewer: older detections are dropped, so a stalled detector blurs everything
 const STALE_MS = 200
@@ -58,15 +62,17 @@ function showError(message: string | null) {
   el.textContent = message ?? ''
 }
 
-// Tracking, velocity and smoothing run on the server; the others only change what this page draws
+// Tracking, velocity, smoothing, the skeleton and hands run on the server; the others only change what this page draws
 type Toggle =
-  | 'blur' | 'depthBg' | 'boxes' | 'stats' | 'com' | 'tracking' | 'velocity' | 'smoothing' | 'map' | 'depth' | 'pipeline' | 'usage'
+  | 'blur' | 'depthBg' | 'boxes' | 'stats' | 'com' | 'skeleton' | 'hands' | 'tracking' | 'velocity' | 'smoothing' | 'map' | 'depth' | 'pipeline' | 'usage'
 const toggles: Record<Toggle, boolean> = {
   blur: false,
   depthBg: true,
   boxes: true,
   stats: true,
   com: true,
+  skeleton: false,
+  hands: false,
   tracking: true,
   velocity: true,
   smoothing: true,
@@ -92,7 +98,8 @@ for (const name of Object.keys(toggles) as Toggle[]) {
     sync()
     statsEl.hidden = !toggles.stats
     showMap()
-    if (name === 'tracking' || name === 'velocity' || name === 'smoothing') applyServerConfig()
+    if (name === 'skeleton' || name === 'hands') showCompute()
+    if (['tracking', 'velocity', 'smoothing', 'skeleton', 'hands'].includes(name)) applyServerConfig()
     syncVelocityToggle()
     try {
       localStorage.setItem(TOGGLES_KEY, JSON.stringify(toggles))
@@ -139,6 +146,7 @@ function renderMap(d: Detections | null) {
 }
 
 const usage = new UsageCard($('usage'))
+const pipeline = new Pipeline($('pipeline'))
 function showMap() {
   $('map-card').hidden = !toggles.map
   $('depth-card').hidden = !toggles.depth
@@ -156,6 +164,8 @@ $('legend').innerHTML =
   DISTANCE_BANDS.map(([, c, label]) => swatch(c, label)).join('') + swatch(UNKNOWN_COLOR, 'Unknown')
 
 let latest: { d: Detections; at: number } | null = null
+let latestSkeletons: { s: Skeletons; at: number } | null = null
+let latestHands: { h: Hands; at: number } | null = null
 let session: {
   deviceId: string
   cam: Camera
@@ -197,18 +207,27 @@ resolutionEl.onchange = () => {
 // while depth is stopped, and host detection drops the camera's detection stream.
 type Where = 'camera' | 'host'
 const COMPUTE_KEY = 'person-tracker-compute'
-const compute: { align: Where; detect: Where; device: string } = { align: 'camera', detect: 'camera', device: 'cpu' }
+const compute: { align: Where; detect: Where; device: string; skeletonDevice: string; handsDevice: string } =
+  { align: 'camera', detect: 'camera', device: '', skeletonDevice: '', handsDevice: '' }
 try {
   Object.assign(compute, JSON.parse(localStorage.getItem(COMPUTE_KEY) ?? '{}'))
 } catch {
   /* storage unavailable: keep defaults */
 }
 let knownCam: Camera | null = null
-let hostDetection: HostDetection | null = null
+let hostDetection: HostModel | null = null
+let skeletonModel: HostModel | null = null
+let handsModel: HostModel | null = null
 const deviceEl = $<HTMLSelectElement>('host-device')
-// A camera that cannot align leaves it to the host; without the model or ONNX Runtime the camera detects
+const skeletonDeviceEl = $<HTMLSelectElement>('skeleton-device')
+const handsDeviceEl = $<HTMLSelectElement>('hands-device')
+const skeletonOn = () => toggles.skeleton && !!skeletonModel?.available
+const handsOn = () => toggles.hands && !!handsModel?.available
+// What a camera cannot do is left to the host; without the model or ONNX Runtime the camera detects
 const alignAt = (cam: Camera | null): Where => (cam && !cam.alignSensorId ? 'host' : compute.align)
-const detectAt = (): Where => (compute.detect === 'host' && hostDetection?.available ? 'host' : 'camera')
+const cameraDetects = () => knownCam?.hasDetection !== false
+const detectAt = (): Where =>
+  !cameraDetects() || (compute.detect === 'host' && hostDetection?.available) ? 'host' : 'camera'
 
 function showCompute() {
   for (const row of document.querySelectorAll<HTMLElement>('[data-where]')) {
@@ -219,19 +238,38 @@ function showCompute() {
       b.disabled =
         key === 'align'
           ? !!knownCam && (!knownCam.hasDepth || (b.dataset.v === 'camera' && !knownCam.alignSensorId))
-          : b.dataset.v === 'host' && !hostDetection?.available
+          : b.dataset.v === 'host' ? !hostDetection?.available : !cameraDetects()
     }
   }
-  const devices = hostDetection?.devices ?? []
-  deviceEl.innerHTML = devices.map((d) => `<option value="${d}">${d.toUpperCase()}</option>`).join('')
-  deviceEl.value = devices.includes(compute.device) ? compute.device : (devices[0] ?? '')
+  const listDevices = (el: HTMLSelectElement, devices: string[] = [], wanted: string) => {
+    el.innerHTML = devices.map((d) => `<option value="${d}">${d.toUpperCase()}</option>`).join('')
+    el.value = devices.includes(wanted) ? wanted : (devices[0] ?? '')
+  }
+  // The CPU shows the load a detecting camera saves; when the host has to detect anyway, rather the faster GPU
+  listDevices(deviceEl, hostDetection?.devices, compute.device || (cameraDetects() ? 'cpu' : 'gpu'))
+  listDevices(skeletonDeviceEl, skeletonModel?.devices, compute.skeletonDevice)
   $('host-device-row').hidden = detectAt() !== 'host'
+  listDevices(handsDeviceEl, handsModel?.devices, compute.handsDevice)
+  for (const [id, model, on, title] of [
+    ['skeleton', skeletonModel, skeletonOn(), "Each person's joints, found by a pose model on this host"],
+    ['hands', handsModel, handsOn(), 'Hands within 1.5 m of the camera and their gesture, found by a model on this host'],
+  ] as const) {
+    $(`${id}-device-row`).hidden = !on
+    const btn = document.querySelector<HTMLButtonElement>(`[data-toggle="${id}"]`)!
+    btn.disabled = !model?.available
+    btn.title = model ? (model.reason ?? title) : knownCam ? 'The server is older than this page: restart it' : 'Needs a camera'
+    if (!on) pipeline.hostAi(id, null)
+  }
+  if (!skeletonOn()) latestSkeletons = null
+  if (!handsOn()) latestHands = null
   $('compute-note').textContent = hostDetection?.available === false
     ? `Person detection on the host is unavailable: ${hostDetection.reason}.`
-    : 'On the host, detection runs the camera\'s own model and finds distance and center of mass the way the camera does.'
+    : cameraDetects()
+      ? 'On the host, detection runs the camera\'s own model and finds distance and center of mass the way the camera does.'
+      : 'This camera does not detect persons itself, so this host does, with the model D585 cameras run.'
 }
 
-function setCompute(update: Partial<typeof compute>) {
+function setCompute(update: Partial<typeof compute>, needsRestart = true) {
   Object.assign(compute, update)
   try {
     localStorage.setItem(COMPUTE_KEY, JSON.stringify(compute))
@@ -239,17 +277,21 @@ function setCompute(update: Partial<typeof compute>) {
     /* ignore */
   }
   showCompute()
-  if (session) restart()
+  if (session) needsRestart ? restart() : applyServerConfig()
 }
 for (const row of document.querySelectorAll<HTMLElement>('[data-where]'))
   for (const b of row.querySelectorAll<HTMLButtonElement>('button'))
     b.onclick = () => setCompute({ [row.dataset.where!]: b.dataset.v as Where })
 deviceEl.onchange = () => setCompute({ device: deviceEl.value })
+skeletonDeviceEl.onchange = () => setCompute({ skeletonDevice: skeletonDeviceEl.value }, false)
+handsDeviceEl.onchange = () => setCompute({ handsDevice: handsDeviceEl.value }, false)
 
 async function loadCamera(cam: Camera) {
   knownCam = cam
   showResolutions(cam)
-  hostDetection = await getHostDetection(cam.deviceId).catch(() => null)
+  ;[hostDetection, skeletonModel, handsModel] = await Promise.all(
+    [getHostDetection, getSkeletonModel, getHandsModel].map((get) => get(cam.deviceId).catch(() => null)),
+  )
   showCompute()
 }
 findCamera().then(loadCamera, () => (resolutionEl.innerHTML = '<option>No camera found</option>'))
@@ -269,7 +311,6 @@ function showDepthNote(cam: Camera | null, mode: DepthMode, align: Where = 'came
 }
 showDepthNote(null, 'none')
 const people = new People(showError)
-const pipeline = new Pipeline($('pipeline'))
 
 // Velocity and smoothing need tracking: their toggles are greyed out while tracking is off
 function syncVelocityToggle() {
@@ -289,6 +330,10 @@ async function applyServerConfig(id = session?.deviceId) {
       smoothing: toggles.smoothing,
       detection: detectAt(),
       host_device: deviceEl.value || 'cpu',
+      skeleton: skeletonOn(),
+      skeleton_device: skeletonDeviceEl.value || 'npu',
+      hands: handsOn(),
+      hands_device: handsDeviceEl.value || 'npu',
     })
   } catch (e) {
     showError((e as Error).message)
@@ -354,6 +399,8 @@ function render() {
     const image = fresh?.image ?? { width: canvas.width, height: canvas.height }
     const depth = session.depthMode === 'aligned' ? depthVideo : null
     drawFrame(ctx, video, fresh?.persons ?? [], image, toggles, cameraMoving === true, depth)
+    if (latestSkeletons && performance.now() - latestSkeletons.at < STALE_MS) drawSkeletons(ctx, latestSkeletons.s)
+    if (latestHands && performance.now() - latestHands.at < STALE_MS) drawHands(ctx, latestHands.h)
     if (toggles.map) renderMap(fresh)
     if (!fresh) showStats(null)
   }
@@ -365,13 +412,15 @@ async function start(known?: Camera) {
   await stopping
   showError(null)
   setState('starting', 'Starting')
-  $('device-detail').textContent = 'Looking for a camera with person detection…'
+  $('device-detail').textContent = 'Looking for a camera…'
   try {
     const cam = known ?? (await findCamera())
     const mode = depthMode(cam)
     await loadCamera(cam)
     const align = alignAt(cam)
     const detect = detectAt()
+    if (detect === 'host' && !hostDetection?.available)
+      throw new Error(`${cam.name} does not detect persons itself, and this host cannot either: ${hostDetection?.reason ?? 'no answer from the server'}`)
     const res = chosenResolution(cam)
     const configs = cam.streams(res, mode !== 'none', detect === 'camera')
     const { width, height } = res
@@ -386,6 +435,14 @@ async function start(known?: Camera) {
       showStats(d)
       showCameraMotion(d.camera_moving)
       pipeline.update(d, toggles)
+    }, (s) => {
+      if (!skeletonOn()) return // one last event after switching off
+      latestSkeletons = { s, at: performance.now() }
+      pipeline.hostAi('skeleton', { count: s.skeletons.length, ms: s.skeleton_ms, device: s.skeleton_device })
+    }, (h) => {
+      if (!handsOn()) return
+      latestHands = { h, at: performance.now() }
+      pipeline.hostAi('hands', { count: h.hands.length, ms: h.hands_ms, device: h.hands_device })
     })
     const closers: (() => void)[] = []
     try {
@@ -432,7 +489,7 @@ async function stopNow() {
   if (!session) return
   const { deviceId, cam, depthMode: mode, align, close } = session
   session = null
-  latest = null
+  latest = latestSkeletons = latestHands = null
   close()
   people.follow(null)
   showCameraMotion(null)

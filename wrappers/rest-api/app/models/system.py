@@ -20,3 +20,7 @@ class SystemUsageInfo(BaseModel):
         None, description="Part of cpu_percent spent detecting persons on the host (model, distance, center of mass)")
     alignment_cpu_percent: Optional[float] = Field(
         None, description="Part of cpu_percent spent aligning depth to color on the host")
+    skeleton_cpu_percent: Optional[float] = Field(
+        None, description="Part of cpu_percent spent finding persons' skeletons on the host")
+    hands_cpu_percent: Optional[float] = Field(
+        None, description="Part of cpu_percent spent finding hands and their gestures on the host")

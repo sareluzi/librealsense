@@ -19,12 +19,19 @@ class PersonAnalyticsConfig(BaseModel):
                               "host with the camera's model (needs ONNX Runtime and the model file; color, and depth "
                               "aligned to it for distances, must stream)")
     host_device: Literal["cpu", "gpu"] = Field("cpu", description="Host device for detection on the host")
+    skeleton: bool = Field(False, description="Find each person's skeleton on this host and send it as "
+                           "person_skeletons events (needs the pose model; color must stream)")
+    skeleton_device: Literal["npu", "gpu", "cpu"] = Field("npu", description="Host device for skeletons")
+    hands: bool = Field(False, description="Find hands near the camera and their gestures on this host and send them as "
+                        "hands events (needs the hand gesture model; color must stream)")
+    hands_device: Literal["npu", "gpu", "cpu"] = Field("npu", description="Host device for hands")
+    hands_max_distance_m: float = Field(1.5, gt=0, le=10, description="Hands farther than this are ignored")
 
 
-class HostDetectionStatus(BaseModel):
+class HostModelStatus(BaseModel):
     available: bool
-    devices: List[str] = Field(description="Host devices detection can run on")
-    reason: Optional[str] = Field(None, description="Why host detection is unavailable")
+    devices: List[str] = Field(description="Host devices it can run on")
+    reason: Optional[str] = Field(None, description="Why it is unavailable")
 
 
 class TrackInfo(BaseModel):

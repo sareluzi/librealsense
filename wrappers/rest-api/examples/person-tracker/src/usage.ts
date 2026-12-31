@@ -12,6 +12,8 @@ const ROWS: { key: keyof Usage; icon: IconName; label: string }[] = [
   { key: 'perception_cpu_percent', icon: 'tracking', label: 'Perception' },
   { key: 'detection_cpu_percent', icon: 'boxes', label: 'Detection' },
   { key: 'alignment_cpu_percent', icon: 'depth', label: 'Alignment' },
+  { key: 'skeleton_cpu_percent', icon: 'skeleton', label: 'Skeleton' },
+  { key: 'hands_cpu_percent', icon: 'hand', label: 'Hands' },
   { key: 'gpu_percent', icon: 'monitor', label: 'GPU' },
   { key: 'npu_percent', icon: 'sparkles', label: 'NPU' },
   { key: 'memory_mb', icon: 'layers', label: 'Memory' },
@@ -59,9 +61,11 @@ export class UsageCard {
               ? 'on host: model, distance, COM'
               : r.key === 'alignment_cpu_percent'
                 ? 'on host: depth to color'
-                : r.key === 'gpu_percent' || r.key === 'npu_percent'
-              ? 'used by this process'
-              : ''
+                : r.key === 'skeleton_cpu_percent' || r.key === 'hands_cpu_percent'
+                  ? 'CPU share; model on its device'
+                  : r.key === 'gpu_percent' || r.key === 'npu_percent'
+                    ? 'used by this process'
+                    : ''
       row.querySelector<HTMLElement>('.usage-bar')!.hidden = memory
       row.querySelector<HTMLElement>('.usage-bar > i')!.style.width = `${Math.min(100, v)}%`
     }

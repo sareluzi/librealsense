@@ -4,7 +4,7 @@
 // Draws one video frame with the privacy blur, the distance-colored person boxes and the velocity
 // arrows, and the top-down map on its own canvas.
 
-import type { ImageInfo, Intrinsics, Person } from './api'
+import type { Hands, ImageInfo, Intrinsics, Person, Skeletons } from './api'
 
 export interface Layers {
   blur: boolean
@@ -133,6 +133,103 @@ export function drawFrame(
   })
   if (layers.com) drawCentersOfMass(ctx, persons, image)
   if (layers.velocity) drawVelocities(ctx, persons, image, font, cameraMoving)
+}
+
+const MIN_JOINT_SCORE = 0.4
+// COCO joint pairs: face, arms, torso, legs. Odd joints are the person's left, even ones their right
+const BONES = [
+  [0, 1], [0, 2], [1, 3], [2, 4], [5, 6], [5, 7], [7, 9], [6, 8], [8, 10],
+  [5, 11], [6, 12], [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
+]
+const sideColor = (joints: number[]) =>
+  joints.every((j) => j % 2) ? '#64d2ff' : joints.every((j) => j && j % 2 === 0) ? '#ff9f0a' : '#fff'
+
+/** Each person's bones and joints: left side blue, right side orange; joints the model is unsure of are left out. */
+export function drawSkeletons(ctx: CanvasRenderingContext2D, { image, skeletons }: Skeletons) {
+  if (!image) return
+  const sx = ctx.canvas.width / image.width
+  const sy = ctx.canvas.height / image.height
+  const lw = Math.max(2, ctx.canvas.height / 200)
+  ctx.save()
+  ctx.lineCap = 'round'
+  for (const { joints } of skeletons) {
+    const seen = (j: number) => joints[j][2] >= MIN_JOINT_SCORE
+    const bones = BONES.filter((b) => b.every(seen))
+    // A dark outline first: visible on any background
+    for (const outline of [true, false]) {
+      ctx.lineWidth = outline ? lw + 3 : lw
+      for (const [a, b] of bones) {
+        ctx.beginPath()
+        ctx.moveTo(joints[a][0] * sx, joints[a][1] * sy)
+        ctx.lineTo(joints[b][0] * sx, joints[b][1] * sy)
+        ctx.strokeStyle = outline ? 'rgba(0,0,0,0.6)' : sideColor([a, b])
+        ctx.stroke()
+      }
+    }
+    joints.forEach(([x, y], j) => {
+      if (!seen(j)) return
+      ctx.beginPath()
+      ctx.arc(x * sx, y * sy, lw * 1.2, 0, 2 * Math.PI)
+      ctx.fillStyle = sideColor([j])
+      ctx.fill()
+      ctx.lineWidth = 1.5
+      ctx.strokeStyle = 'rgba(0,0,0,0.75)'
+      ctx.stroke()
+    })
+  }
+  ctx.restore()
+}
+
+const HAND_COLOR = '#30d158'
+const FINGERS = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [5, 9, 10, 11, 12], [9, 13, 14, 15, 16], [13, 17, 18, 19, 20], [0, 17]]
+export const GESTURES: Record<string, string> = {
+  Closed_Fist: '✊ Fist',
+  Open_Palm: '✋ Open palm',
+  Pointing_Up: '☝️ Pointing up',
+  Thumb_Down: '👎 Thumbs down',
+  Thumb_Up: '👍 Thumbs up',
+  Victory: '✌️ Victory',
+  ILoveYou: '🤟 I love you',
+}
+
+/** Each hand's fingers, and its gesture and distance in a label above it. */
+export function drawHands(ctx: CanvasRenderingContext2D, { image, hands }: Hands) {
+  const { width, height } = ctx.canvas
+  const lw = Math.max(2, height / 240)
+  const font = Math.max(14, Math.round(height / 28))
+  ctx.save()
+  ctx.lineCap = ctx.lineJoin = 'round'
+  ctx.font = `600 ${font}px system-ui, sans-serif`
+  for (const { joints, gesture, distance_m } of hands) {
+    const at = joints.map(([x, y]) => [(x * width) / image.width, (y * height) / image.height])
+    ctx.beginPath()
+    for (const finger of FINGERS) finger.forEach((j, i) => (i ? ctx.lineTo(at[j][0], at[j][1]) : ctx.moveTo(at[j][0], at[j][1])))
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)' // dark outline: visible on any background
+    ctx.lineWidth = lw + 3
+    ctx.stroke()
+    ctx.strokeStyle = HAND_COLOR
+    ctx.lineWidth = lw
+    ctx.stroke()
+    ctx.fillStyle = '#fff'
+    for (const [x, y] of at) {
+      ctx.beginPath()
+      ctx.arc(x, y, lw, 0, 2 * Math.PI)
+      ctx.fill()
+    }
+    if (!gesture) continue
+    const label = [GESTURES[gesture] ?? gesture, distance_m && `${distance_m.toFixed(2)} m`].filter(Boolean).join(' · ')
+    const w = ctx.measureText(label).width + font
+    const [xs, ys] = [at.map((p) => p[0]), at.map((p) => p[1])]
+    const x = Math.max(0, Math.min((Math.min(...xs) + Math.max(...xs) - w) / 2, width - w))
+    const y = Math.max(0, Math.min(...ys) - font * 2)
+    ctx.beginPath()
+    ctx.roundRect(x, y, w, font * 1.6, font * 0.4)
+    ctx.fillStyle = HAND_COLOR
+    ctx.fill()
+    ctx.fillStyle = '#000'
+    ctx.fillText(label, x + font / 2, y + font * 1.15)
+  }
+  ctx.restore()
 }
 
 const add = (a: number[], b: number[], k: number) => a.map((v, i) => v + b[i] * k)

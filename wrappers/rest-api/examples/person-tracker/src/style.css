@@ -1101,3 +1101,8 @@ canvas.taggable {
   color: var(--rs-warn);
   border-color: color-mix(in srgb, var(--rs-warn) 50%, transparent);
 }
+
+.toggle:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

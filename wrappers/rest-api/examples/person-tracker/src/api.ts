@@ -57,10 +57,36 @@ export interface AnalyticsConfig {
   smoothing: boolean
   detection: 'camera' | 'host'
   host_device: string
+  skeleton: boolean
+  skeleton_device: string
+  hands: boolean
+  hands_device: string
 }
 
-/** Whether the server can detect persons itself (ONNX Runtime + the camera's model), and on which devices. */
-export interface HostDetection {
+/** The hands near the camera in one color frame. */
+export interface Hands {
+  device_id: string
+  image: ImageInfo
+  hands: {
+    joints: [number, number][] // 21, wrist first then thumb to little finger; color px
+    gesture: string | null // e.g. Thumb_Up
+    distance_m: number | null // null when too close to measure
+  }[]
+  hands_device: string
+  hands_ms: number
+}
+
+/** The skeletons of one detection frame's persons, sent just after it. */
+export interface Skeletons {
+  device_id: string
+  image: ImageInfo | null
+  skeletons: { track_id: number | null; joints: [number, number, number][] }[] // 17 COCO joints: x, y (color px), score
+  skeleton_device: string
+  skeleton_ms: number // all persons of the frame
+}
+
+/** Whether the server can run a model itself (runtime + model file), and on which devices, preferred first. */
+export interface HostModel {
   available: boolean
   devices: string[]
   reason: string | null
@@ -127,6 +153,7 @@ export interface Resolution {
 export interface Camera {
   deviceId: string
   name: string
+  hasDetection: boolean // detects persons itself; if not, the host has to
   resolutions: Resolution[] // color sizes at the OD rate (that depth also has, when there is depth), largest first
   hasDepth: boolean
   alignSensorId: string | null // the sensor with on-camera depth-to-color alignment, if any
@@ -134,8 +161,11 @@ export interface Camera {
   streams: (res: Resolution, depth: boolean, od: boolean) => StreamConfig[]
 }
 
-/** First camera with an object detection stream, and the streams to start on it. */
+const DEFAULT_FPS = 30 // without an object detection stream to match
+
+/** First camera that detects persons itself, else the first with color, and the streams to start on it. */
 export async function findCamera(): Promise<Camera> {
+  let fallback: Camera | null = null
   const devices = await request<{ device_id: string; name: string }[]>('GET', '/devices/')
   for (const dev of devices) {
     const sensors = await request<Sensor[]>('GET', `/devices/${dev.device_id}/sensors/`)
@@ -148,10 +178,10 @@ export async function findCamera(): Promise<Camera> {
     }
     const od = pick('object_detection')
     const color = pick('color')
-    if (!od || !color) continue
-    const odProfile = od.profiles.reduce((a, b) => (b.fps > a.fps ? b : a))
+    if (!color || (!od && fallback)) continue
+    const odProfile = od?.profiles.reduce((a, b) => (b.fps > a.fps ? b : a))
     const atOdRate = (ps: Profile[], format: string) =>
-      ps.filter((p) => p.format.toLowerCase() === format && p.fps === odProfile.fps)
+      ps.filter((p) => p.format.toLowerCase() === format && p.fps === (odProfile?.fps ?? DEFAULT_FPS))
     const rgb = atOdRate(color.profiles, 'rgb8')
     // Color and depth always run at one resolution, so aligned depth matches color pixel for pixel
     const depth = pick('depth')
@@ -172,21 +202,25 @@ export async function findCamera(): Promise<Camera> {
       const options = await request<{ option_id: string }[]>('GET', `/devices/${dev.device_id}/sensors/${depth.sensor.sensor_id}/options/`)
       if (options.some((o) => o.option_id === 'enable_aligned_depth')) alignSensorId = depth.sensor.sensor_id
     }
-    return {
+    const camera: Camera = {
       deviceId: dev.device_id,
       name: dev.name,
+      hasDetection: !!od,
       resolutions,
       hasDepth: z16.length > 0,
       alignSensorId,
       streams: (res, withDepth, withOd) => [
         toConfig(color.sensor.sensor_id, rgb.find(same(res))!),
-        ...(withOd ? [toConfig(od.sensor.sensor_id, odProfile)] : []),
+        ...(withOd && od && odProfile ? [toConfig(od.sensor.sensor_id, odProfile)] : []),
         ...(imu.every(Boolean) ? (imu as StreamConfig[]) : []),
         ...(withDepth && depth ? [toConfig(depth.sensor.sensor_id, z16.find(same(res))!)] : []),
       ],
     }
+    if (od) return camera
+    fallback = camera
   }
-  throw new Error('No connected camera has an object detection stream')
+  if (fallback) return fallback
+  throw new Error('No connected camera has a color stream this page can use')
 }
 
 /** The server process's share of the host; null where the machine cannot measure it. */
@@ -200,6 +234,8 @@ export interface Usage {
   perception_cpu_percent: number | null // the part of cpu_percent spent on host person processing
   detection_cpu_percent: number | null // ... detecting persons on the host
   alignment_cpu_percent: number | null // ... aligning depth to color on the host
+  skeleton_cpu_percent: number | null // ... finding skeletons
+  hands_cpu_percent: number | null // ... finding hands and gestures
 }
 
 export const getUsage = () => request<Usage>('GET', '/system/usage')
@@ -222,7 +258,11 @@ export const setConfig = (deviceId: string, config: AnalyticsConfig) =>
   request<AnalyticsConfig>('PUT', `${analytics(deviceId)}/config`, config)
 
 export const getHostDetection = (deviceId: string) =>
-  request<HostDetection>('GET', `${analytics(deviceId)}/host-detection`)
+  request<HostModel>('GET', `${analytics(deviceId)}/host-detection`)
+
+export const getSkeletonModel = (deviceId: string) => request<HostModel>('GET', `${analytics(deviceId)}/skeleton`)
+
+export const getHandsModel = (deviceId: string) => request<HostModel>('GET', `${analytics(deviceId)}/hands`)
 
 export const getTracks = (deviceId: string) => request<Track[]>('GET', `${analytics(deviceId)}/tracks`)
 
@@ -235,10 +275,14 @@ export const getIdentities = (deviceId: string) => request<string[]>('GET', `${a
 export const forgetIdentity = (deviceId: string, name: string) =>
   request('DELETE', `${analytics(deviceId)}/identities/${encodeURIComponent(name)}`)
 
-/** Subscribe to the server's per-OD-frame person results. Returns the unsubscribe function. */
-export function onDetections(deviceId: string, callback: (d: Detections) => void): () => void {
+/** Subscribe to the server's per-OD-frame person results and skeletons, and hands. Returns the unsubscribe function. */
+export function onDetections(
+  deviceId: string, callback: (d: Detections) => void, onSkeletons: (s: Skeletons) => void, onHands: (h: Hands) => void,
+): () => void {
   const socket = io({ path: '/socket', transports: ['websocket', 'polling'], tryAllTransports: true })
   socket.on('person_detections', (d: Detections) => d.device_id === deviceId && callback(d))
+  socket.on('person_skeletons', (s: Skeletons) => s.device_id === deviceId && onSkeletons(s))
+  socket.on('hands', (h: Hands) => h.device_id === deviceId && onHands(h))
   return () => socket.disconnect()
 }
 

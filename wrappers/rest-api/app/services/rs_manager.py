@@ -118,11 +118,14 @@ class RealSenseManager:
         self.sio = sio
         self.metadata_socket_server = MetadataSocketServer(sio, self)
         self.person_analytics = PersonAnalytics(self._emit_socket_event, get_settings().PERSON_IDENTITIES_FILE,
-                                                get_settings().PERSON_DETECTOR_MODEL)
+                                                get_settings().PERSON_DETECTOR_MODEL, get_settings().PERSON_POSE_MODEL,
+                                                get_settings().HAND_GESTURE_MODEL)
         self.align_busy_s = 0.0  # host CPU time spent aligning depth to color, for the usage report
         self.system_usage = SystemUsage(lambda: {"perception": self.person_analytics.busy_s,
                                                  "detection": self.person_analytics.detection_busy_s,
-                                                 "alignment": self.align_busy_s})
+                                                 "alignment": self.align_busy_s,
+                                                 "skeleton": self.person_analytics.skeleton_busy_s,
+                                                 "hands": self.person_analytics.hands_busy_s})
 
         # --- Per-Sensor Streaming State (Sensor API) ---
         # Tracks which mode each device is using: "pipeline", "sensor", or "idle"
@@ -1220,6 +1223,7 @@ class RealSenseManager:
         try:
             self.metadata_socket_server.stop_broadcast(device_id)
             self.person_analytics.stop_host(device_id)
+            self.person_analytics.stop_models(device_id)
             self.pipelines[device_id].stop()
         except Exception as e:
             logging.error("Failed to stop streaming for %s: %s", device_id, e)
@@ -1620,9 +1624,11 @@ class RealSenseManager:
                         start = time.thread_time()
                         frames = align_processor.process(frames)
                         self.align_busy_s += time.thread_time() - start
-                    if self.person_analytics.wants_host_frames(device_id) and frames.get_color_frame():
-                        self.person_analytics.on_host_frame(device_id, frames.get_color_frame(),
-                                                            frames.get_depth_frame() or None)
+                    if color := frames.get_color_frame():
+                        depth = frames.get_depth_frame() or None
+                        if self.person_analytics.wants_host_frames(device_id):
+                            self.person_analytics.on_host_frame(device_id, color, depth)
+                        self.person_analytics.on_frame(device_id, color, depth)
 
                     # Process frames outside the lock for better performance
                     processed_frames = {}

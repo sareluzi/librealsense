@@ -12,7 +12,8 @@ from app.services import system_usage as su
 from app.services.rs_manager import RealSenseManager
 
 KEYS = {"cpu_percent", "system_cpu_percent", "cpu_cores", "memory_mb", "gpu_percent", "npu_percent",
-        "perception_cpu_percent", "detection_cpu_percent", "alignment_cpu_percent"}
+        "perception_cpu_percent", "detection_cpu_percent", "alignment_cpu_percent", "skeleton_cpu_percent",
+        "hands_cpu_percent"}
 
 
 def _sample(monkeypatch, busy=None):

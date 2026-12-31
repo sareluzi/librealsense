@@ -36,8 +36,13 @@ const MARKUP = `
       ${item('tracking', 'tracking', 'Tracking &amp; re-ID')}
       ${item('velocity', 'velocity', '3D velocity')}
     </div>
+    <div class="pl-layer pl-host" id="pl-host-ai" hidden>
+      <h3>Host AI</h3>
+      ${item('skeleton', 'skeleton', 'Skeleton')}
+      ${item('hands', 'hand', 'Hand gestures')}
+    </div>
     <div class="pl-layer pl-moved" id="pl-moved" hidden>
-      <h3>Moved from the camera<span class="pl-badge pl-load" title="Running on the host to show the load the camera takes off it">Host load</span></h3>
+      <h3>In place of the camera<span class="pl-badge pl-load" title="Work a D585 does on-camera, running on this host">Host load</span></h3>
       ${item('h-align', 'depth', 'Depth alignment')}
       ${item('h-detect', 'boxes', 'Person detection')}
       ${item('h-com', 'com', 'Center of mass')}
@@ -84,9 +89,18 @@ export class Pipeline {
     this.root.dataset.live = 'false'
     for (const id of ['rgb', 'depth', 'imu', 'detect', 'com', 'distance', 'tracking', 'velocity']) this.set(id, 'Idle', false)
     this.show({ align: 'camera', detect: 'camera' })
+    this.hostAi('skeleton', null)
+    this.hostAi('hands', null)
   }
 
-  /** Show each moved stage in the host's "Moved from the camera" layer, and leave a placeholder on the camera. */
+  /** An optional host model's stage, shown while it is on (null: off). */
+  hostAi(id: 'skeleton' | 'hands', now: { count: number; ms: number; device: string } | null) {
+    this.root.querySelector<HTMLElement>(`#pl-${id}`)!.hidden = !now
+    if (now) this.set(id, `${now.count} · ${now.ms.toFixed(0)} ms ${now.device.toUpperCase()}`)
+    this.root.querySelector<HTMLElement>('#pl-host-ai')!.hidden = !this.root.querySelector('#pl-host-ai .pl-item:not([hidden])')
+  }
+
+  /** Show each moved stage in the host's "In place of the camera" layer, and leave a placeholder on the camera. */
   private show(at: { align: string; detect: string }) {
     const host = at.detect === 'host'
     const el = (id: string) => this.root.querySelector<HTMLElement>(`#pl-${id}`)!
