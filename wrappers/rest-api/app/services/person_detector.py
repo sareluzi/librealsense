@@ -12,6 +12,8 @@ score threshold 0.03, then NMS at IoU 0.65.
 
 import logging
 import threading
+from contextlib import nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -74,6 +76,21 @@ def preprocess(rgb: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.rint(out).transpose(2, 0, 1)[None] / 255.0, dtype=np.float32)
 
 
+def warp(rgb: np.ndarray, back: np.ndarray, width: int, height: int) -> np.ndarray:
+    """A width x height view of the image, black outside it; `back` (2x3) takes its pixels to the image's."""
+    if cv2 is not None:
+        return cv2.warpAffine(rgb, back, (width, height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    x, y = np.einsum("ij,jhw->ihw", back[:, :2], np.mgrid[0:height, 0:width][::-1]) + back[:, 2, None, None]
+    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+    out = np.zeros((height, width, 3), np.float32)
+    for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        xi, yi = x0 + dx, y0 + dy
+        inside = (xi >= 0) & (xi < rgb.shape[1]) & (yi >= 0) & (yi < rgb.shape[0])
+        weight = (1 - np.abs(x - xi)) * (1 - np.abs(y - yi)) * inside
+        out += rgb[yi * inside, xi * inside] * weight[..., None]
+    return out
+
+
 def nms(boxes: np.ndarray, scores: np.ndarray, iou: float) -> List[int]:
     """Greedy NMS, highest score first (ties by index); drops boxes overlapping a kept one by more than iou."""
     order = np.lexsort((np.arange(len(scores)), -scores))
@@ -117,21 +134,40 @@ def decode(outputs: List[np.ndarray], width: int, height: int) -> List[Tuple[Lis
             for i in nms(boxes, scores, NMS_IOU)]
 
 
+# DirectML crashes the process when one model runs while another runs or is freed: GPU models take turns,
+# and open_model keeps every model it opened
+_gpu_lock = threading.Lock()
+
+
+@lru_cache(maxsize=None)
+def open_model(model_path: Path, device: str, outputs: Optional[Tuple[str, ...]] = None
+               ) -> Callable[[np.ndarray], List[np.ndarray]]:
+    """A one-input ONNX model on one of PROVIDERS' devices, as a function."""
+    if ort is None:
+        raise RuntimeError("ONNX Runtime is not installed")
+    # One thread: inference then runs on the caller's thread, so its CPU time is measurable, and ORT's
+    # default pool spins idle cores (on an 8-core laptop ~4x the CPU for a 1.5x faster frame)
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+    turn = _gpu_lock if device == "gpu" else nullcontext()
+    with turn:
+        session = ort.InferenceSession(str(model_path), opts, providers=[PROVIDERS[device]])
+    name = session.get_inputs()[0].name
+
+    def run(x: np.ndarray) -> List[np.ndarray]:
+        with turn:
+            return session.run(outputs, {name: x})
+    return run
+
+
 class HostDetector:
     def __init__(self, model_path: Path, device: str = "cpu"):
-        if ort is None:
-            raise RuntimeError("ONNX Runtime is not installed")
         self.device = device
-        # One thread: inference then runs on the caller's thread, so its CPU time is measurable, and ORT's
-        # default pool spins idle cores (on an 8-core laptop ~4x the CPU for a 1.5x faster frame)
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
-        self._session = ort.InferenceSession(str(model_path), opts, providers=[PROVIDERS[device]])
-        self._input = self._session.get_inputs()[0].name
+        self._run = open_model(model_path, device)
 
     def detect(self, rgb: np.ndarray) -> List[Tuple[List[int], int]]:
         """Persons in an RGB image: [(box [x1, y1, x2, y2], score 0-100)]."""
-        return decode(self._session.run(None, {self._input: preprocess(rgb)}), rgb.shape[1], rgb.shape[0])
+        return decode(self._run(preprocess(rgb)), rgb.shape[1], rgb.shape[0])
 
 
 class LatestFrameWorker:
@@ -167,4 +203,4 @@ class LatestFrameWorker:
             try:
                 self._process(item)
             except Exception:
-                logger.exception("Host person detection failed")
+                logger.exception("%s failed", threading.current_thread().name)

@@ -110,6 +110,36 @@ def test_model_runs_on_an_image():
     assert all(0 <= s <= 100 for _, s in found)
 
 
+def test_gpu_models_stay_open_and_take_turns(monkeypatch):
+    # DirectML crashes the process when a model runs while another runs or is freed
+    running, overlaps, made = [], [], []
+
+    class Session:
+        def __init__(self, *_, **__):
+            made.append(self)
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="x")]
+
+        def run(self, *_):
+            overlaps.append(len(running))
+            running.append(1)
+            time.sleep(0.01)
+            running.pop()
+
+    monkeypatch.setattr(pd, "ort", SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=Session))
+    pd.open_model.cache_clear()
+    try:
+        assert pd.open_model(Path("a"), "gpu") is pd.open_model(Path("a"), "gpu") and len(made) == 1
+        threads = [threading.Thread(target=lambda m=m: [m(None) for _ in range(5)])
+                   for m in (pd.open_model(Path("a"), "gpu"), pd.open_model(Path("b"), "gpu"))]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert overlaps == [0] * 10
+    finally:
+        pd.open_model.cache_clear()
+
+
 # ---- The host path through PersonAnalytics ----
 
 class _Intr(SimpleNamespace):
